@@ -86,7 +86,15 @@ log-file=syslog
 simple-log
 ''', 0o640)
 run('chown', 'root:turnserver', '/etc/turnserver.conf')
-write('/etc/nginx/conf.d/sokrat-ws-limit.conf', '''limit_conn_zone $binary_remote_addr zone=sokrat_ws:10m;
+write('/etc/nginx/conf.d/sokrat-ws-limit.conf', '''# Ticket-bearing SIP connections are authenticated per device and reconnect
+# with a fresh ticket; grouping them by carrier NAT address throttles every
+# handset behind the same tower. Only ticketless probes share the per-address
+# flood cap.
+map $arg_ticket $sokrat_ws_key {
+    default $binary_remote_addr;
+    "~."    "";
+}
+limit_conn_zone $sokrat_ws_key zone=sokrat_ws:10m;
 ''')
 write('/etc/nginx/sites-available/sokrat-sip', f'''# Only WebSocket SIP is exposed. No ARI/HTTP PBX endpoints.
 server {{

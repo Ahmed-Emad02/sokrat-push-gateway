@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('assert');
-const { matchPjsipChannel, dbToAsteriskVolume } = require('../src/index');
+const { matchPjsipChannel, findPjsipChannels, parseConciseChannelLines, dbToAsteriskVolume } = require('../src/index');
 
 console.log('=== Running Channel Matching & Float Volume Conversion Unit Tests ===');
 
@@ -57,5 +57,46 @@ console.log('✓ Multi-call isolation test passed');
 assert.strictEqual(matchPjsipChannel([], '150'), null, 'Empty list must return null');
 assert.strictEqual(matchPjsipChannel(multiCallRows, '999'), null, 'Non-existent ext must return null');
 console.log('✓ Non-existent extension test passed');
+
+// Test 6: Several PJSIP legs for one extension must never resolve to the first.
+const duplicateLegs = [
+    'PJSIP/150-00000100!from-internal!100!1!Up!AppDial!(Outgoing Line)!150!!!10!bridge-a!100.1!100.1',
+    'PJSIP/150-00000101!from-internal!100!1!Up!AppDial!(Outgoing Line)!150!!!10!bridge-b!101.1!101.1'
+];
+assert.deepStrictEqual(
+    findPjsipChannels(duplicateLegs, '150'),
+    ['PJSIP/150-00000100', 'PJSIP/150-00000101'],
+    'All active legs must be returned for callId disambiguation'
+);
+assert.strictEqual(
+    matchPjsipChannel(duplicateLegs, '150'),
+    null,
+    'Multiple legs without callId must be rejected, not resolved to the first'
+);
+console.log('✓ Ambiguous multi-leg extension test passed');
+
+// Test 7: Direct endpoint matches are authoritative; callerid-only matches are
+// not mixed in when a direct channel exists.
+const directAndCallerIdLegs = [
+    'PJSIP/151-00000110!from-internal!100!1!Up!AppDial!(Outgoing Line)!150!!!10!bridge-c!110.1!110.1',
+    'PJSIP/150-00000111!from-internal!100!1!Up!AppDial!(Outgoing Line)!100!!!10!bridge-d!111.1!111.1'
+];
+assert.deepStrictEqual(
+    findPjsipChannels(directAndCallerIdLegs, '150'),
+    ['PJSIP/150-00000111'],
+    'Direct PJSIP/150 leg must exclude callerid-only fallback legs'
+);
+
+// Test 8: Concise rows keep the identity fields used by callId matching.
+const parsedRows = parseConciseChannelLines([
+    'Output: PJSIP/150-00000112!from-internal!100!1!Up!AppDial!(Outgoing Line)!150!!!3!10!bridge-e!112.1'
+]);
+assert.deepStrictEqual(parsedRows, [{
+    channel: 'PJSIP/150-00000112',
+    callerId: '150',
+    bridgeId: 'bridge-e',
+    uniqueId: '112.1'
+}]);
+console.log('✓ Channel parse and direct-match tests passed');
 
 console.log('=== ALL UNIT TESTS PASSED SUCCESSFULLY ===');

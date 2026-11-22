@@ -1,4 +1,12 @@
-limit_conn_zone $binary_remote_addr zone=sokrat_ws:10m;
+# Ticket-bearing SIP connections are authenticated per device and reconnect
+# with a fresh ticket; grouping them by carrier NAT address throttles every
+# handset behind the same tower. Only ticketless probes share the per-address
+# flood cap.
+map $arg_ticket $sokrat_ws_key {
+    default $binary_remote_addr;
+    "~."    "";
+}
+limit_conn_zone $sokrat_ws_key zone=sokrat_ws:10m;
 limit_req_zone $binary_remote_addr zone=push_reg:10m rate=10r/s;
 
 server {

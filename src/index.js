@@ -692,56 +692,165 @@ function dbToAsteriskVolume(db) {
     }
 }
 
-function matchPjsipChannel(lines, ext) {
-    if (!ext || !Array.isArray(lines)) return null;
-    let targetChannel = null;
-    // Pass 1: Strict scan for direct PJSIP channel prefix match (e.g. PJSIP/150-0000000a)
+function parseConciseChannelLines(lines) {
+    if (!Array.isArray(lines)) return [];
+    const rows = [];
     for (const line of lines) {
-        const cleanLine = line.replace(/^Output:\s*/, '').trim();
+        const cleanLine = String(line || '').replace(/^Output:\s*/, '').trim();
         if (!cleanLine || !cleanLine.includes('!')) continue;
         const parts = cleanLine.split('!');
-        const ch = parts[0] || '';
-        if (ch.startsWith(`PJSIP/${ext}-`)) {
-            targetChannel = ch;
-            break;
-        }
+        if (!parts[0]) continue;
+        rows.push({
+            channel: parts[0],
+            callerId: parts[7] || '',
+            bridgeId: parts[12] || '',
+            uniqueId: parts[13] || ''
+        });
     }
-
-    // Pass 2: Fallback scan strictly among PJSIP channels matching callerid
-    if (!targetChannel) {
-        for (const line of lines) {
-            const cleanLine = line.replace(/^Output:\s*/, '').trim();
-            if (!cleanLine || !cleanLine.includes('!')) continue;
-            const parts = cleanLine.split('!');
-            const ch = parts[0] || '';
-            const cid = parts[7] || '';
-            if (ch.startsWith('PJSIP/') && (cid === ext || cid.includes(`<${ext}>`))) {
-                targetChannel = ch;
-                break;
-            }
-        }
-    }
-
-    return targetChannel;
+    return rows;
 }
 
-async function setAsteriskChannelVolume({ extension, callId, gainDb }) {
+function findPjsipChannels(lines, ext) {
+    if (!ext) return [];
+    const rows = parseConciseChannelLines(lines);
+    const direct = new Set();
+    const byCallerId = new Set();
+    for (const row of rows) {
+        if (!row.channel.startsWith('PJSIP/')) continue;
+        if (row.channel.startsWith(`PJSIP/${ext}-`)) {
+            direct.add(row.channel);
+        } else if (row.callerId === ext || row.callerId.includes(`<${ext}>`)) {
+            byCallerId.add(row.channel);
+        }
+    }
+    // A direct endpoint channel is authoritative for the extension. Only fall
+    // back to CallerID matches when no direct channel exists, and never mix
+    // the two sets: mixing can select an unrelated leg.
+    return [...(direct.size ? direct : byCallerId)];
+}
+
+function matchPjsipChannel(lines, ext) {
+    const candidates = findPjsipChannels(lines, ext);
+    // Returning the first of several legs applies the volume to an arbitrary
+    // call. Callers that need a subset must pass callId or channel identity.
+    return candidates.length === 1 ? candidates[0] : null;
+}
+
+async function getChannelVariable(channel, variable) {
+    const resp = await amiCommand([{
+        Action: 'Getvar',
+        Channel: channel,
+        Variable: variable
+    }]);
+    const text = String(resp || '').replace(/\r/g, '');
+    if (!/^Response:\s*Success/im.test(text)) return null;
+    const match = text.match(/^Value:\s*(.*)$/im);
+    return match ? match[1].trim() : null;
+}
+
+async function resolvePjsipChannel({ extension, callId, channel }) {
     const ext = String(extension || '').trim();
     if (!/^[0-9]{2,6}$/.test(ext)) {
-        return { success: false, error: 'Invalid extension format' };
+        return { success: false, code: 'INVALID_EXTENSION', error: 'Invalid extension format' };
     }
-    const targetGain = dbToAsteriskVolume(gainDb);
-    let targetChannel = null;
+
+    let candidates = [];
     try {
         const resp = await amiCommand([{ Action: 'Command', Command: 'core show channels concise' }]);
-        const lines = (resp || '').split('\n');
-        targetChannel = matchPjsipChannel(lines, ext);
+        candidates = findPjsipChannels((resp || '').split('\n'), ext);
     } catch (amiErr) {
         console.warn('[push-gateway] AMI core show channels concise notice:', amiErr.message);
+        return { success: false, code: 'AMI_UNAVAILABLE', error: 'Unable to inspect active channels' };
     }
-    if (!targetChannel) {
-        return { success: false, error: 'No active channel found for extension ' + ext };
+
+    if (!candidates.length) {
+        return { success: false, code: 'NOT_FOUND', error: 'No active channel found for extension ' + ext };
     }
+
+    if (channel) {
+        const requested = String(channel).trim();
+        if (!candidates.includes(requested)) {
+            return {
+                success: false,
+                code: 'NOT_FOUND',
+                error: `Channel ${requested} is not an active PJSIP channel for extension ${ext}`
+            };
+        }
+        return { success: true, channel: requested };
+    }
+
+    if (candidates.length === 1) {
+        return { success: true, channel: candidates[0] };
+    }
+
+    if (!callId) {
+        return {
+            success: false,
+            code: 'AMBIGUOUS',
+            error: `Multiple active channels for extension ${ext}; callId or channel is required`
+        };
+    }
+
+    const rawCallId = String(callId).trim().toLowerCase();
+    if (!rawCallId) {
+        return {
+            success: false,
+            code: 'AMBIGUOUS',
+            error: `Multiple active channels for extension ${ext}; callId or channel is required`
+        };
+    }
+    let normalizedCallId = null;
+    try {
+        normalizedCallId = normalizeCallId(rawCallId).toLowerCase();
+    } catch (_) {}
+
+    const matched = [];
+    for (const candidate of candidates) {
+        const identities = new Set();
+        try {
+            const callVar = await getChannelVariable(candidate, 'SOKRAT_CALL_ID');
+            if (callVar) identities.add(callVar.toLowerCase());
+            const linkedId = await getChannelVariable(candidate, 'CHANNEL(linkedid)');
+            if (linkedId) {
+                identities.add(linkedId.toLowerCase());
+                try {
+                    identities.add(normalizeCallId(linkedId).toLowerCase());
+                } catch (_) {}
+            }
+        } catch (err) {
+            // A channel that vanishes mid-probe simply cannot match.
+            console.warn(`[push-gateway] channel identity probe failed on ${candidate}:`, err.message);
+            continue;
+        }
+        if (identities.has(rawCallId) || (normalizedCallId && identities.has(normalizedCallId))) {
+            matched.push(candidate);
+        }
+    }
+
+    if (matched.length === 1) {
+        return { success: true, channel: matched[0] };
+    }
+    if (matched.length > 1) {
+        return {
+            success: false,
+            code: 'AMBIGUOUS',
+            error: `Multiple active channels for extension ${ext} match callId; channel is required`
+        };
+    }
+    return {
+        success: false,
+        code: 'NOT_FOUND',
+        error: `No active channel for extension ${ext} matches callId`
+    };
+}
+
+async function setAsteriskChannelVolume({ extension, callId, channel, gainDb }) {
+    const targetGain = dbToAsteriskVolume(gainDb);
+    const resolved = await resolvePjsipChannel({ extension, callId, channel });
+    if (!resolved.success) {
+        return resolved;
+    }
+    const targetChannel = resolved.channel;
 
     if (!/^PJSIP\/[0-9]{2,6}-[0-9a-f]+$/i.test(targetChannel)) {
         return { success: false, error: 'Unexpected channel name format: ' + targetChannel };
@@ -770,7 +879,7 @@ async function setAsteriskChannelVolume({ extension, callId, gainDb }) {
 
 app.post('/api/call/volume', async (req, res) => {
     try {
-        const { extension, callId } = req.body || {};
+        const { extension, callId, channel } = req.body || {};
         if (!extension && !callId) {
             return res.status(400).json({ success: false, error: 'extension or callId is required' });
         }
@@ -778,9 +887,12 @@ app.post('/api/call/volume', async (req, res) => {
             ? req.body.micGainDb
             : (req.body?.gainDb !== undefined ? req.body.gainDb : req.body?.gain);
         const gain = Math.max(GAIN_MIN_DB, Math.min(GAIN_MAX_DB, parseFloat(rawGain) || 0));
-        const result = await setAsteriskChannelVolume({ extension, callId, gainDb: gain });
+        const result = await setAsteriskChannelVolume({ extension, callId, channel, gainDb: gain });
         if (!result.success) {
-            return res.status(404).json(result);
+            const status = result.code === 'AMBIGUOUS'
+                ? 409
+                : (result.code === 'INVALID_EXTENSION' ? 400 : 404);
+            return res.status(status).json(result);
         }
         res.json(result);
     } catch (err) {
@@ -798,7 +910,7 @@ async function start() {
         console.log(`[Sokrat Push Gateway] APNs=${apnsReady ? 'ON' : 'OFF'}  FCM=${fcmReady ? 'ON' : 'OFF'}`);
     });
 }
-module.exports = { app, buildCtx, androidCallMessage, CALL_PUSH_TTL_MS, CANCEL_PUSH_TTL_MS, dbConfig, normalizeCallId, tokenFingerprint, matchPjsipChannel, dbToAsteriskVolume,
+module.exports = { app, buildCtx, androidCallMessage, CALL_PUSH_TTL_MS, CANCEL_PUSH_TTL_MS, dbConfig, normalizeCallId, tokenFingerprint, matchPjsipChannel, findPjsipChannels, parseConciseChannelLines, resolvePjsipChannel, dbToAsteriskVolume,
     GAIN_MIN_DB, GAIN_MAX_DB,
     initializePush: reloadPushProviders, watchPushCredentials };
 

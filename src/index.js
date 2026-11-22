@@ -748,22 +748,12 @@ async function getChannelVariable(channel, variable) {
     return match ? match[1].trim() : null;
 }
 
-async function resolvePjsipChannel({ extension, callId, channel }) {
+async function resolvePjsipChannelCandidates(candidates, { extension, callId, sipCallId, channel }, probe = getChannelVariable) {
     const ext = String(extension || '').trim();
     if (!/^[0-9]{2,6}$/.test(ext)) {
         return { success: false, code: 'INVALID_EXTENSION', error: 'Invalid extension format' };
     }
-
-    let candidates = [];
-    try {
-        const resp = await amiCommand([{ Action: 'Command', Command: 'core show channels concise' }]);
-        candidates = findPjsipChannels((resp || '').split('\n'), ext);
-    } catch (amiErr) {
-        console.warn('[push-gateway] AMI core show channels concise notice:', amiErr.message);
-        return { success: false, code: 'AMI_UNAVAILABLE', error: 'Unable to inspect active channels' };
-    }
-
-    if (!candidates.length) {
+    if (!Array.isArray(candidates) || !candidates.length) {
         return { success: false, code: 'NOT_FOUND', error: 'No active channel found for extension ' + ext };
     }
 
@@ -779,54 +769,61 @@ async function resolvePjsipChannel({ extension, callId, channel }) {
         return { success: true, channel: requested };
     }
 
-    if (candidates.length === 1) {
-        return { success: true, channel: candidates[0] };
+    const rawCallId = callId === undefined || callId === null ? '' : String(callId).trim().toLowerCase();
+    const rawSipCallId = sipCallId === undefined || sipCallId === null ? '' : String(sipCallId).trim().toLowerCase();
+    // No identity is the legacy manual-volume path. It is only safe when there
+    // is exactly one active leg; otherwise the request is ambiguous.
+    if (!rawCallId && !rawSipCallId) {
+        return candidates.length === 1
+            ? { success: true, channel: candidates[0] }
+            : {
+                success: false,
+                code: 'AMBIGUOUS',
+                error: `Multiple active channels for extension ${ext}; callId or channel is required`
+            };
     }
 
-    if (!callId) {
-        return {
-            success: false,
-            code: 'AMBIGUOUS',
-            error: `Multiple active channels for extension ${ext}; callId or channel is required`
-        };
-    }
-
-    const rawCallId = String(callId).trim().toLowerCase();
-    if (!rawCallId) {
-        return {
-            success: false,
-            code: 'AMBIGUOUS',
-            error: `Multiple active channels for extension ${ext}; callId or channel is required`
-        };
-    }
     let normalizedCallId = null;
     try {
         normalizedCallId = normalizeCallId(rawCallId).toLowerCase();
     } catch (_) {}
 
     const matched = [];
+    let probeFailed = false;
     for (const candidate of candidates) {
         const identities = new Set();
         try {
-            const callVar = await getChannelVariable(candidate, 'SOKRAT_CALL_ID');
-            if (callVar) identities.add(callVar.toLowerCase());
-            const linkedId = await getChannelVariable(candidate, 'CHANNEL(linkedid)');
+            const callVar = await probe(candidate, 'SOKRAT_CALL_ID');
+            if (callVar) identities.add(String(callVar).trim().toLowerCase());
+            const sipCallVar = await probe(candidate, 'CHANNEL(pjsip,call-id)');
+            if (sipCallVar) identities.add(String(sipCallVar).trim().toLowerCase());
+            const linkedId = await probe(candidate, 'CHANNEL(linkedid)');
             if (linkedId) {
-                identities.add(linkedId.toLowerCase());
+                identities.add(String(linkedId).trim().toLowerCase());
                 try {
-                    identities.add(normalizeCallId(linkedId).toLowerCase());
+                    identities.add(normalizeCallId(String(linkedId).trim()).toLowerCase());
                 } catch (_) {}
             }
         } catch (err) {
-            // A channel that vanishes mid-probe simply cannot match.
+            // Never fall through to a different leg when identity cannot be
+            // verified: a stale AGC request must not change a newer call.
+            probeFailed = true;
             console.warn(`[push-gateway] channel identity probe failed on ${candidate}:`, err.message);
             continue;
         }
-        if (identities.has(rawCallId) || (normalizedCallId && identities.has(normalizedCallId))) {
+        if ((rawCallId && (identities.has(rawCallId) || (normalizedCallId && identities.has(normalizedCallId)))) ||
+            (rawSipCallId && identities.has(rawSipCallId))) {
             matched.push(candidate);
         }
     }
 
+    if (probeFailed) {
+        return {
+            success: false,
+            code: 'AMI_UNAVAILABLE',
+            error: `Unable to verify call identity for extension ${ext}`
+        };
+    }
     if (matched.length === 1) {
         return { success: true, channel: matched[0] };
     }
@@ -844,9 +841,25 @@ async function resolvePjsipChannel({ extension, callId, channel }) {
     };
 }
 
-async function setAsteriskChannelVolume({ extension, callId, channel, gainDb }) {
+async function resolvePjsipChannel({ extension, callId, sipCallId, channel }) {
+    const ext = String(extension || '').trim();
+    if (!/^[0-9]{2,6}$/.test(ext)) {
+        return { success: false, code: 'INVALID_EXTENSION', error: 'Invalid extension format' };
+    }
+    let candidates = [];
+    try {
+        const resp = await amiCommand([{ Action: 'Command', Command: 'core show channels concise' }]);
+        candidates = findPjsipChannels((resp || '').split('\n'), ext);
+    } catch (amiErr) {
+        console.warn('[push-gateway] AMI core show channels concise notice:', amiErr.message);
+        return { success: false, code: 'AMI_UNAVAILABLE', error: 'Unable to inspect active channels' };
+    }
+    return resolvePjsipChannelCandidates(candidates, { extension: ext, callId, sipCallId, channel });
+}
+
+async function setAsteriskChannelVolume({ extension, callId, sipCallId, channel, gainDb }) {
     const targetGain = dbToAsteriskVolume(gainDb);
-    const resolved = await resolvePjsipChannel({ extension, callId, channel });
+    const resolved = await resolvePjsipChannel({ extension, callId, sipCallId, channel });
     if (!resolved.success) {
         return resolved;
     }
@@ -879,7 +892,7 @@ async function setAsteriskChannelVolume({ extension, callId, channel, gainDb }) 
 
 app.post('/api/call/volume', async (req, res) => {
     try {
-        const { extension, callId, channel } = req.body || {};
+        const { extension, callId, sipCallId, channel } = req.body || {};
         if (!extension && !callId) {
             return res.status(400).json({ success: false, error: 'extension or callId is required' });
         }
@@ -887,7 +900,7 @@ app.post('/api/call/volume', async (req, res) => {
             ? req.body.micGainDb
             : (req.body?.gainDb !== undefined ? req.body.gainDb : req.body?.gain);
         const gain = Math.max(GAIN_MIN_DB, Math.min(GAIN_MAX_DB, parseFloat(rawGain) || 0));
-        const result = await setAsteriskChannelVolume({ extension, callId, channel, gainDb: gain });
+        const result = await setAsteriskChannelVolume({ extension, callId, sipCallId, channel, gainDb: gain });
         if (!result.success) {
             const status = result.code === 'AMBIGUOUS'
                 ? 409
@@ -910,7 +923,7 @@ async function start() {
         console.log(`[Sokrat Push Gateway] APNs=${apnsReady ? 'ON' : 'OFF'}  FCM=${fcmReady ? 'ON' : 'OFF'}`);
     });
 }
-module.exports = { app, buildCtx, androidCallMessage, CALL_PUSH_TTL_MS, CANCEL_PUSH_TTL_MS, dbConfig, normalizeCallId, tokenFingerprint, matchPjsipChannel, findPjsipChannels, parseConciseChannelLines, resolvePjsipChannel, dbToAsteriskVolume,
+module.exports = { app, buildCtx, androidCallMessage, CALL_PUSH_TTL_MS, CANCEL_PUSH_TTL_MS, dbConfig, normalizeCallId, tokenFingerprint, matchPjsipChannel, findPjsipChannels, parseConciseChannelLines, resolvePjsipChannel, resolvePjsipChannelCandidates, dbToAsteriskVolume,
     GAIN_MIN_DB, GAIN_MAX_DB,
     initializePush: reloadPushProviders, watchPushCredentials };
 

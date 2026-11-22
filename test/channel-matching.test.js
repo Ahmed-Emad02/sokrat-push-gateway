@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('assert');
-const { matchPjsipChannel, findPjsipChannels, parseConciseChannelLines, dbToAsteriskVolume } = require('../src/index');
+const { matchPjsipChannel, findPjsipChannels, parseConciseChannelLines, resolvePjsipChannelCandidates, dbToAsteriskVolume } = require('../src/index');
 
 console.log('=== Running Channel Matching & Float Volume Conversion Unit Tests ===');
 
@@ -100,3 +100,50 @@ assert.deepStrictEqual(parsedRows, [{
 console.log('✓ Channel parse and direct-match tests passed');
 
 console.log('=== ALL UNIT TESTS PASSED SUCCESSFULLY ===');
+
+// Test 9: callId identity is validated even when only one leg exists. A stale
+// AGC update must not change a newer call.
+(async () => {
+    const one = ['PJSIP/150-00000200'];
+    const identities = new Map([
+        ['PJSIP/150-00000200', { 'SOKRAT_CALL_ID': 'new-call-id', 'CHANNEL(pjsip,call-id)': 'sip-call-id', 'CHANNEL(linkedid)': 'linked-new' }],
+    ]);
+    const probe = async (channel, variable) => identities.get(channel)?.[variable] ?? null;
+
+    const stale = await resolvePjsipChannelCandidates(one, { extension: '150', callId: 'old-call-id' }, probe);
+    assert.deepStrictEqual(stale, {
+        success: false,
+        code: 'NOT_FOUND',
+        error: 'No active channel for extension 150 matches callId',
+    }, 'A stale callId must not select the sole newer leg');
+
+    const matching = await resolvePjsipChannelCandidates(one, { extension: '150', callId: 'new-call-id' }, probe);
+    assert.deepStrictEqual(matching, { success: true, channel: 'PJSIP/150-00000200' });
+
+    // JsSIP session.id is `call_id + from_tag`; the separate SIP Call-ID must
+    // match CHANNEL(pjsip,call-id), and a stale session id must not.
+    const sipMatching = await resolvePjsipChannelCandidates(one, {
+        extension: '150', callId: 'sip-call-id-from-tag', sipCallId: 'sip-call-id',
+    }, probe);
+    assert.deepStrictEqual(sipMatching, { success: true, channel: 'PJSIP/150-00000200' });
+    const sipStale = await resolvePjsipChannelCandidates(one, {
+        extension: '150', callId: 'sip-call-id-from-tag', sipCallId: 'old-sip-call-id',
+    }, probe);
+    assert.strictEqual(sipStale.code, 'NOT_FOUND');
+
+    const legacy = await resolvePjsipChannelCandidates(one, { extension: '150' }, probe);
+    assert.deepStrictEqual(legacy, { success: true, channel: 'PJSIP/150-00000200' });
+
+    const two = ['PJSIP/150-00000201', 'PJSIP/150-00000202'];
+    const bothProbe = async () => 'new-call-id';
+    const ambiguous = await resolvePjsipChannelCandidates(two, { extension: '150', callId: 'new-call-id' }, bothProbe);
+    assert.strictEqual(ambiguous.code, 'AMBIGUOUS');
+
+    const probeFailure = async () => { throw new Error('AMI down'); };
+    const unavailable = await resolvePjsipChannelCandidates(one, { extension: '150', callId: 'new-call-id' }, probeFailure);
+    assert.strictEqual(unavailable.code, 'AMI_UNAVAILABLE');
+    console.log('✓ callId identity resolver tests passed');
+})().catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+});

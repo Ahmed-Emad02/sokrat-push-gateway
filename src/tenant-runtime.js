@@ -193,7 +193,12 @@ function createTenantRuntime({ control, pushFile, getRelay, authorizePbx, sendTo
                 const upstream = await fetch(`${route.apiUrl.replace(/\/+$/, '')}/api/extension/v1/call-volume`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json', ...signed },
-                    body: JSON.stringify({ micGainDb: gain }),
+                    body: JSON.stringify({
+                        micGainDb: gain,
+                        callId: req.body?.callId,
+                        sipCallId: req.body?.sipCallId,
+                        channel: req.body?.channel,
+                    }),
                     signal: AbortSignal.timeout(5000),
                     redirect: 'error',
                 });

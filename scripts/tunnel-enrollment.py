@@ -35,6 +35,7 @@ from tunnel_media_material import new_material, for_role
 ROOT = Path('/etc/sokrat/tunnel-enrollment')
 CONFIG = ROOT / 'config.json'
 REGISTRY = ROOT / 'installations.json'
+MAX_PENDING_INSTALLATIONS = 5
 FIREWALL_CLIENT = ROOT / 'firewall-client.json'
 PAIRING_FILE = Path('/etc/sokrat/gateway-tunnel-enrollment.token')
 BRIDGE_FILE = Path('/etc/sokrat/gateway-tunnel-bridge.token')
@@ -284,6 +285,13 @@ def reserve(config, installations, body):
         return entry
     if not hmac.compare_digest(str(body.get('pairingSecret', '')), config['pairingSecret']):
         raise ValueError('Pairing credential refused')
+    # The pairing code is shared and reusable, and every new installation keeps
+    # its slot forever. Cap installations that were never approved so a leaked
+    # code cannot use up the tenant slots; approving or retrying a known
+    # installation is unaffected (handled above).
+    pending = sum(1 for row in installations.values() if not row.get('controlRegistered'))
+    if pending >= MAX_PENDING_INSTALLATIONS:
+        raise ValueError('Too many PBXs are waiting for approval; approve or remove them first')
     # Merge reserved slots from retired tenants too. Never recycle allocations.
     plan_path,_ = trusted_state(config)
     plan = read_json(plan_path, {'schemaVersion': 1, 'allocations': {}})

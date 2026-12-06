@@ -129,7 +129,7 @@ for index in range(len(frame)):
 assert m.parse_frame(gateway_key, m.pack_frame(
     gateway_key, m.DATA, 1, session, b''))[3] == b''
 assert len(m.pack_frame(gateway_key, m.DATA, 1, session, b'x' * 1400)) == 1464
-for arguments in [(0, 1, session, b''), (7, 1, session, b''),
+for arguments in [(0, 1, session, b''), (8, 1, session, b''),
                   (1, 1, session[:-1], b''), (1, -1, session, b''),
                   (1, 1 << 64, session, b''), (1, 1, session, b'x' * 1401)]:
     try:
@@ -406,7 +406,11 @@ for junk in [b'', b'x' * 63, b'SKMU' + bytes(60), bytes(200)]:
     gw.handle_datagram(junk, PBX)
 gw.handle_datagram(m.pack_frame(m.mac_key(key, b'pbx'), m.DATA, 1,
                                b'Q' * 16, wire_packet), PBX)
-assert gw.active_address is None and not gout
+# An authenticated frame without a gateway session only earns a RESET.
+assert gw.active_address is None and gtun == [] and len(gout) == 1
+reset, address = gout.pop(0)
+assert address == PBX
+assert m.parse_frame(m.mac_key(key, b'gateway'), reset)[:3] == (m.RESET, 0, b'Q' * 16)
 handshake(gw, cl, gout, cout)
 assert gw.replay.highest == 0
 # A bad tag does not consume a replay slot; the valid packet still passes.
@@ -703,6 +707,80 @@ now[0] += 40.0
 cl.handle_datagram(accepted, GATEWAY)
 assert cl.last_received != now[0]
 assert m.client_rebind_due(now[0], created, cl.last_received)
+print('ok')
+`).trim(), 'ok');
+});
+
+test('a gateway that lost the session sends one authenticated RESET and the PBX re-handshakes at once', () => {
+    assert.equal(python(common + `
+now, gw, cl, gout, cout, gtun, ctun = make_links()
+handshake(gw, cl, gout, cout)
+old_session = cl.session
+# Gateway daemon restart: a fresh GatewayLink with the same key and plan.
+gw2 = m.GatewayLink(key, plan, gw.clock, lambda: bytes([90]) * 16)
+gout2 = []
+gw2.emit = lambda data, address: gout2.append((data, address))
+gw2.tun_write = gtun.append
+packet = inner(plan['pbxIp'], plan['gatewayIp'], b'voice')
+assert cl.send_data(packet)
+gw2.handle_datagram(cout.pop(0)[0], PBX)
+assert gtun == [] and len(gout2) == 1
+reset, address = gout2.pop(0)
+assert address == PBX
+# Rate limited: a burst of PBX frames inside one second earns no more RESETs.
+for _ in range(5):
+    assert cl.send_data(packet)
+    gw2.handle_datagram(cout.pop(0)[0], PBX)
+assert not gout2
+# The PBX restarts its handshake immediately instead of after 30 s.
+cl.handle_datagram(reset, GATEWAY)
+assert cl.pending and not cl.active
+hello = cout.pop(0)[0]
+assert m.parse_frame(m.mac_key(key, b'pbx'), hello)[0] == m.HELLO
+gw2.handle_datagram(hello, PBX)
+cl.handle_datagram(gout2.pop(0)[0], GATEWAY)
+gw2.handle_datagram(cout.pop(0)[0], PBX)
+cl.handle_datagram(gout2.pop(0)[0], GATEWAY)
+assert cl.active and cl.session == gw2.active_session != old_session
+assert cl.send_data(packet)
+gw2.handle_datagram(cout.pop(0)[0], PBX)
+assert gtun == [packet]
+print('ok')
+`).trim(), 'ok');
+});
+
+test('a NAT move earns a RESET at the new address only; forged, stale or replayed RESETs change nothing', () => {
+    assert.equal(python(common + `
+now, gw, cl, gout, cout, gtun, ctun = make_links()
+handshake(gw, cl, gout, cout)
+session = cl.session
+packet = inner(plan['pbxIp'], plan['gatewayIp'], b'voice')
+assert cl.send_data(packet)
+frame = cout.pop(0)[0]
+moved = ('198.51.100.9', 50123)
+gw.handle_datagram(frame, moved)
+# The pinned address and replay state are unchanged; the new address is told.
+assert gw.active_address == PBX and gw.replay.highest == 0 and gtun == []
+reset, address = gout.pop(0)
+assert address == moved and not gout
+# A RESET with a bad tag, from another source, for another session or while a
+# handshake is pending is ignored.
+forged = reset[:-1] + bytes([reset[-1] ^ 1])
+cl.handle_datagram(forged, GATEWAY)
+cl.handle_datagram(reset, ('203.0.113.5', 26003))
+cl.handle_datagram(m.pack_frame(m.mac_key(key, b'gateway'), m.RESET, 0, b'S' * 16,
+                                m.pad_control(b'')), GATEWAY)
+cl.handle_datagram(m.pack_frame(m.mac_key(key, b'gateway'), m.RESET, 3, session,
+                                m.pad_control(b'')), GATEWAY)
+assert cl.active and cl.session == session and not cout
+# The frame from the pinned address still passes.
+gw.handle_datagram(frame, PBX)
+assert gtun == [packet]
+cl.handle_datagram(reset, GATEWAY)
+assert cl.pending and not cl.active
+cout.clear()
+cl.handle_datagram(reset, GATEWAY)
+assert cl.pending and not cout
 print('ok')
 `).trim(), 'ok');
 });

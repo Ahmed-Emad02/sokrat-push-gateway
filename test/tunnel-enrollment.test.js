@@ -503,3 +503,35 @@ with __import__('tempfile').TemporaryDirectory() as temporary:
 print('ok')`], { cwd: path.join(__dirname, '../scripts'), encoding: 'utf8', timeout: 15000 });
     assert.equal(output.trim(), 'ok');
 });
+
+test('a shared pairing code cannot fill the slots with installations that were never approved', () => {
+    const output = execFileSync('python3', ['-B', '-c', `
+import copy,importlib.util,json,tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+s=importlib.util.spec_from_file_location('enrollment','tunnel-enrollment.py')
+m=importlib.util.module_from_spec(s);s.loader.exec_module(m)
+config={'pairingSecret':'p'*43,'mediaPool':'10.253.0.0/22','publicHost':'gateway.example.test',
+        'trustedStateDir':'/fixture/trusted'}
+def row(slot,approved):
+ plan=m.allocation('pbx_%016x'%(slot+1),slot,'10.253.0.0/22')
+ return {'pbxId':plan['pbxId'],'installationId':'%032x'%(slot+1),'secretHash':m.hash_secret('s'*43),
+         'plan':plan,'ports':m.proxy_ports(slot),'controlRegistered':approved}
+rows={r['installationId']:r for r in [row(i,False) for i in range(m.MAX_PENDING_INSTALLATIONS)]+[row(9,True)]}
+with tempfile.TemporaryDirectory() as temporary:
+ root=Path(temporary); writes=[]
+ installer=SimpleNamespace(private_directory=lambda p:None)
+ with patch.object(m,'ROOT',root),patch.object(m,'save_json',side_effect=lambda f,v:writes.append(f)), \\
+      patch.object(m,'load_installer',return_value=installer):
+  fresh={'installationId':'e'*32,'installationSecret':'d'*43,'name':'New','pairingSecret':'p'*43}
+  try:m.reserve(config,rows,fresh);raise AssertionError('pending cap ignored')
+  except ValueError as error:assert 'waiting for approval' in str(error)
+  assert writes==[],writes
+  # A known installation still gets its own allocation back.
+  known=rows['%032x'%1]
+  again=m.reserve(config,rows,{'installationId':known['installationId'],'installationSecret':'s'*43})
+  assert again is known and writes==[]
+print('ok')`], { cwd: path.join(__dirname, '../scripts'), encoding: 'utf8', timeout: 20000 });
+    assert.equal(output.trim(), 'ok');
+});

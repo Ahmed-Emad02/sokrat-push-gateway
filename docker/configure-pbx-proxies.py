@@ -11,6 +11,9 @@ nginx auth_request.  The PBX's own login remains the second factor.
 """
 import json
 import os
+import subprocess
+import sys
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -31,7 +34,7 @@ def proxy_port(api_port):
     return port if PORT_BASE <= port <= PORT_BASE + 99 else None
 
 
-def main():
+def render():
     try:
         data = json.loads(CONTROL_DATA_FILE.read_text())
     except FileNotFoundError:
@@ -137,13 +140,63 @@ def main():
             '}',
             '',
         ]
+    return '\n'.join(lines), len(entries)
+
+
+def write(text):
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     temporary = OUTPUT.with_name(OUTPUT.name + '.tmp')
-    temporary.write_text('\n'.join(lines))
+    temporary.write_text(text)
     os.chmod(temporary, 0o644)
     os.replace(temporary, OUTPUT)
-    print(f'[pbx-proxy] generated {len(entries)} PBX dashboard listener(s) at {OUTPUT}')
+
+
+def current():
+    try:
+        return OUTPUT.read_text()
+    except FileNotFoundError:
+        return None
+
+
+def sync(run=subprocess.run):
+    """Regenerate after a PBX is added, edited or removed, then reload nginx.
+
+    The control server runs unprivileged, so it cannot rewrite nginx itself;
+    without this a PBX added after container start gets an "Open Sokrat VOIP"
+    button whose port has no listener.  A config nginx rejects is rolled back.
+    """
+    text, count = render()
+    previous = current()
+    if text == previous:
+        return False
+    write(text)
+    test = run(['nginx', '-t'], capture_output=True, text=True)
+    if test.returncode != 0:
+        if previous is None:
+            OUTPUT.unlink(missing_ok=True)
+        else:
+            write(previous)
+        print('[pbx-proxy] nginx rejected the regenerated config; kept the previous one: '
+              + (test.stderr or '').strip()[-400:], file=sys.stderr, flush=True)
+        return False
+    run(['nginx', '-s', 'reload'], check=False)
+    print(f'[pbx-proxy] {count} PBX dashboard listener(s) updated; nginx reloaded', flush=True)
+    return True
+
+
+def main(argv):
+    if '--watch' in argv:
+        interval = max(2, int(os.environ.get('PBX_PROXY_SYNC_SECONDS', '10')))
+        while True:
+            try:
+                sync()
+            except (Exception, SystemExit) as error:
+                print(f'[pbx-proxy] sync failed: {error}', file=sys.stderr, flush=True)
+            time.sleep(interval)
+    text, count = render()
+    write(text)
+    print(f'[pbx-proxy] generated {count} PBX dashboard listener(s) at {OUTPUT}')
 
 
 if __name__ == '__main__':
-    main()
+    main(sys.argv[1:])

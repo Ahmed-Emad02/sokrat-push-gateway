@@ -43,7 +43,7 @@ EOF
 fi
 
 # Root-owned nginx listeners for the PBX dashboards. This runs before nginx
-# starts; rerun it after adding a PBX and reload nginx to expose the new button.
+# starts; the sokrat-pbx-proxy-sync program keeps it current when PBXs change.
 python3 /usr/local/bin/configure-pbx-proxies.py || \
     echo "[entrypoint] WARNING: PBX dashboard proxy config generation failed" >&2
 

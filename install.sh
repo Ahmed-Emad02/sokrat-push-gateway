@@ -586,6 +586,11 @@ else
     if [ "$TLS_READY" = true ]; then
         add_firewall_port "${HTTPS_PORT}/tcp"
         add_firewall_port "${WSS_PORT}/tcp"
+        # "Open Sokrat VOIP": per-PBX dashboard proxies (39000 + FRP API port
+        # % 100) and the control sign-in they redirect to. nginx gates every
+        # request on a control session; the PBX login stays the second factor.
+        add_firewall_port "39000:39099/tcp"
+        add_firewall_port "39100/tcp"
     fi
 
     configure_ufw() {

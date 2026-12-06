@@ -11,7 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-RUN_DIR = Path('/run/sokrat-turn')
+RUN_DIR = Path(os.environ.get('SOKRAT_TURN_RUN_DIR', '/run/sokrat-turn'))
 RUN_DIR.mkdir(parents=True, exist_ok=True)
 TENANT_SERVICE_PATTERN = re.compile(r'^sokrat-tenant-turn@([a-z0-9-]+)\.service$')
 
@@ -28,15 +28,27 @@ def is_process_alive(pid):
         return False
 
 
+def is_tenant_process(pid, slug):
+    # A pid file survives a container restart (/run is kept), and the number
+    # can then belong to another tenant's turnserver. Only a turnserver using
+    # this tenant's own config counts as running.
+    try:
+        args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    conf = f"/etc/sokrat/turn/{slug}/turnserver.conf".encode()
+    return bool(args) and args[0].endswith(b"turnserver") and conf in args
+
+
 def get_tenant_pid(slug):
     pid_file = get_pid_file(slug)
     if not pid_file.exists():
         return None
     try:
         pid = int(pid_file.read_text().strip())
-        return pid if is_process_alive(pid) else None
     except (ValueError, OSError):
         return None
+    return pid if is_process_alive(pid) and is_tenant_process(pid, slug) else None
 
 
 def start_tenant(slug):

@@ -21,6 +21,8 @@ rm -f /etc/nginx/sites-enabled/default
 mkdir -p /etc/sokrat/ssh /etc/sokrat/turn
 
 mkdir -p /run/sokrat-tenant-onboarding /run/sokrat-tenant-provisioning /run/sokrat-turn
+# Tenant TURN pid files from before a container restart name dead or reused pids.
+rm -f /run/sokrat-turn/*.pid
 chown root:sokrat-push /run/sokrat-tenant-onboarding
 chmod 0750 /run/sokrat-tenant-onboarding
 
